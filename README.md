@@ -18,6 +18,9 @@ Everything is fictional: the brand Arvel, its 3 products, manuals and 6 customer
   `book_technician`, `log_outcome`, `escalate_to_human`.
 - `app.py`: the Streamlit interface (chat + photo upload + "Live operations" panel with visits avoided,
   euros avoided, tickets, hand-offs and the AI cost of the conversation).
+- `ui/`: the interface layer only: `style.css` (all custom CSS), `components.py` (chat bubbles, repair checklist,
+  tool timeline, alert cards, KPI panel, sidebar cards), `icons.py` (SVG pictograms), `replay.py` (replay mode).
+  The theme (dark, Archivo font, role colours) is in `.streamlit/config.toml`.
 - `data/`: warranty register (`appliances.json`) and customer-level manuals (`manuals/*.md`).
 - `tests/test_agent.py`: offline tests with a scripted fake model (`python tests/test_agent.py`).
 
@@ -48,6 +51,18 @@ of the defence so it wakes up (about 30 seconds).
 
 Run locally instead: `pip install -r requirements.txt`, put the key in `.streamlit/secrets.toml`
 (same line as above), then `streamlit run app.py`.
+
+## Replay mode (fallback for the defence, no API key needed)
+
+Open the app with `?replay=1` at the end of the URL (for example `https://reparo-xxxx.streamlit.app/?replay=1`,
+or `http://localhost:8501/?replay=1`), or set `REPARO_REPLAY = "1"` in the secrets or the environment.
+The app then replays a recorded conversation without calling any API: the E21 case solved remotely, then the
+"burning smell" safety case. Click a case card or "Play next" (or send any message) to play the next recorded
+message. The recorded answers go through the real agent loop and tools, so the panel, tickets and hand-offs
+behave as in the live app; a "Replay" label is shown in the header. Off by default.
+
+For tests and screenshots, `?replay=1&autoplay=N` plays the first N recorded messages on load
+(3 = E21 solved, 4 = up to the safety case). Screenshots: `docs/screenshots/`.
 
 ## Demo script (3 minutes, slide 3)
 

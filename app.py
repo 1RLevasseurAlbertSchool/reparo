@@ -1,7 +1,9 @@
 """Reparo: AI after-sales assistant for home-appliance brands (proof of concept).
 
 Run locally:  streamlit run app.py
-Secrets:      ANTHROPIC_API_KEY (and optionally REPARO_MODEL) in .streamlit/secrets.toml
+Secrets:      OPENROUTER_API_KEY or ANTHROPIC_API_KEY (and optionally REPARO_MODEL) in .streamlit/secrets.toml
+Replay mode:  streamlit run app.py, then open http://localhost:8501/?replay=1 (or set REPARO_REPLAY=1).
+              Plays a recorded conversation without any API call (fallback for the live demo).
 """
 
 from __future__ import annotations
@@ -10,38 +12,17 @@ import base64
 import io
 import os
 from datetime import date
+from types import SimpleNamespace as NS
 
 import streamlit as st
 
 import agent
+from ui import components as ui
+from ui import replay
 
-st.set_page_config(page_title="Reparo · AI after-sales assistant", page_icon="🔧", layout="wide")
-
-CSS = """
-<style>
-  html, body, [class*="css"] { font-family: 'Inter', 'Helvetica Neue', Arial, sans-serif; }
-  .block-container { padding-top: 2rem; max-width: 1200px; }
-  h1 { font-weight: 650; letter-spacing: -0.02em; font-size: 1.9rem !important; margin-bottom: 0 !important; }
-  .sub { color: #5B6472; font-size: 0.95rem; margin-top: 0.2rem; margin-bottom: 1.2rem; }
-  .kpi { border: 1px solid #E5E7EB; border-radius: 10px; padding: 12px 14px; margin-bottom: 10px; background: #FFFFFF; }
-  .kpi .label { color: #5B6472; font-size: 0.78rem; text-transform: uppercase; letter-spacing: 0.04em; }
-  .kpi .value { color: #0B1F3A; font-size: 1.55rem; font-weight: 650; line-height: 1.3; }
-  .kpi .value.accent { color: #1F5EFF; }
-  .tool { color: #5B6472; font-size: 0.8rem; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; margin: 2px 0; }
-  .ticket { border-left: 3px solid #1F5EFF; padding: 6px 10px; margin: 6px 0; background: #F6F8FB; font-size: 0.84rem; }
-  .handoff { border-left: 3px solid #D92D20; padding: 6px 10px; margin: 6px 0; background: #FEF3F2; font-size: 0.84rem; }
-  .note { color: #8A93A2; font-size: 0.75rem; }
-</style>
-"""
-st.markdown(CSS, unsafe_allow_html=True)
-
-TOOL_LABELS = {
-    "lookup_appliance": "Warranty register",
-    "search_manual": "Service manual",
-    "book_technician": "Technician booking",
-    "log_outcome": "Case outcome",
-    "escalate_to_human": "Hand-off to human",
-}
+st.set_page_config(page_title="Reparo · AI after-sales assistant", page_icon=ui.FAVICON, layout="wide",
+                   initial_sidebar_state="expanded")
+ui.inject_css()
 
 
 def get_secret(name: str, default: str | None = None) -> str | None:
@@ -73,74 +54,49 @@ else:
     MODELS = {"Claude Sonnet 5.5 (default)": "claude-sonnet-5-5",
               "Claude Haiku 5.5 (cheapest)": "claude-haiku-5-5"}
 
+# Replay mode (off by default): recorded conversation, no API call. The recorded model responses
+# are in Anthropic format and go through agent.run_turn with a fake client.
+REPLAY = replay.is_enabled(st.query_params, get_secret)
+
 
 def reset():
     st.session_state.messages = []
     st.session_state.display = []
     st.session_state.state = agent.new_state()
+    st.session_state.replay_cursor = 0
+    st.session_state.kpi_shown = {"visits": 0, "saved": 0}
 
 
 if "messages" not in st.session_state:
     reset()
 
-# ----------------------------------------------------------------------- sidebar
-register = agent.load_register()
-today = date.today()
-with st.sidebar:
-    st.markdown("### Demo appliances")
-    st.caption("Fictional brand Arvel. Give one of these serial numbers to the assistant.")
-    for a in register["appliances"]:
-        end = agent.warranty_end(date.fromisoformat(a["purchase_date"]), register["legal_warranty_years"])
-        status = "under warranty" if today <= end else "out of warranty"
-        st.markdown(f"`{a['serial']}`  \n{a['type'].split(' (')[0]} · {status}")
-    st.divider()
-    models = MODELS
-    default_model = get_secret("REPARO_MODEL", list(MODELS.values())[0])
-    labels = list(models)
-    idx = list(models.values()).index(default_model) if default_model in models.values() else 0
-    model_label = st.selectbox("Model", labels, index=idx)
-    model = models[model_label]
-    if st.button("New conversation", width="stretch"):
-        reset()
-        st.rerun()
-    st.markdown('<p class="note">Proof of concept. Fictional brand, products and customers. '
-                'Answers are generated live by the model from the Arvel manuals.</p>', unsafe_allow_html=True)
 
-# ------------------------------------------------------------------------ header
-st.markdown("<h1>Reparo</h1>", unsafe_allow_html=True)
-st.markdown('<div class="sub">AI after-sales assistant · demo for Arvel (fictional brand). '
-            'Describe a problem with a washing machine, a dishwasher or a fridge, or send a photo of the display.</div>',
-            unsafe_allow_html=True)
-
-if not API_KEY:
-    st.error("No API key found. Add OPENROUTER_API_KEY (or ANTHROPIC_API_KEY) to the app secrets (see README).")
-    st.stop()
-client = get_client(PROVIDER, API_KEY)
-
-left, right = st.columns([2.1, 1], gap="large")
+def queue(text, files=None):
+    st.session_state.pending = (text, list(files or []))
 
 
-def render_events(events):
-    for e in events:
-        label = TOOL_LABELS.get(e["tool"], e["tool"])
-        detail = ""
-        inp, out = e["input"], e["output"]
-        if e["tool"] == "lookup_appliance" and out.get("found"):
-            detail = f"{out['model']} · {'under warranty until ' + out['warranty_end'] if out['under_warranty'] else 'out of warranty'}"
-        elif e["tool"] == "search_manual":
-            titles = [s["title"] for s in out.get("sections", [])][1:]
-            detail = f"{inp.get('model')} · {', '.join(titles)}"
-        elif e["tool"] == "book_technician" and out.get("booked"):
-            detail = f"{out['ticket_id']} · {out['slot']} · part: {out['probable_part']}"
-        elif e["tool"] == "log_outcome":
-            detail = out.get("value") or inp.get("outcome", "")
-        elif e["tool"] == "escalate_to_human":
-            detail = f"{out.get('handoff_id')} · {inp.get('reason')} · priority {inp.get('priority')}"
-        st.markdown(f'<div class="tool">→ {label}{" · " + detail if detail else ""}</div>', unsafe_allow_html=True)
+def on_chat_submit():
+    value = st.session_state.get("chat")
+    if value is None:
+        return
+    if isinstance(value, str):
+        queue(value)
+    else:
+        queue(value.text, value.files)
 
+
+def on_example(text: str):
+    if REPLAY and text in replay.FIRST_MESSAGES:
+        st.session_state.replay_cursor = replay.SCENARIO_START[replay.FIRST_MESSAGES[text]]
+    queue(text)
+
+
+# ----------------------------------------------------------------------- turn
 
 def to_jpeg(uploaded) -> bytes:
     from PIL import Image
+    if hasattr(uploaded, "seek"):  # the photo is read twice: preview while waiting, then the turn
+        uploaded.seek(0)
     img = Image.open(uploaded)
     img = img.convert("RGB")
     img.thumbnail((1024, 1024))
@@ -149,96 +105,179 @@ def to_jpeg(uploaded) -> bytes:
     return buf.getvalue()
 
 
-def handle(text: str, files=None):
+class StepReporter:
+    """Wraps the model client to show which step the agent is on while it works.
+
+    It only observes the responses (which tools the model asks for); requests and responses are passed
+    through unchanged, so the agent's behaviour is the same with or without it.
+    """
+
+    def __init__(self, client, provider: str, show):
+        self._create = client.chat.completions.create if provider == "openrouter" else client.messages.create
+        self._provider, self._show = provider, show
+        self.done: list[str] = []
+        if provider == "openrouter":
+            self.chat = NS(completions=NS(create=self.create))
+        else:
+            self.messages = NS(create=self.create)
+
+    def create(self, **kw):
+        response = self._create(**kw)
+        if self._provider == "openrouter":
+            names = [tc.function.name for tc in (response.choices[0].message.tool_calls or [])]
+        else:
+            names = [b.name for b in response.content if getattr(b, "type", "") == "tool_use"]
+        if names:
+            self.done += [ui.TOOL_LABELS.get(n, n) for n in names]
+            self._show(self.done, ui.NEXT_STEP.get(names[-1], "Writing the answer"))
+        return response
+
+
+def handle(text: str, files, client, provider: str, model: str, today: date, show_step):
+    """One customer turn. Same message handling as before the redesign; `client` may be the replay client."""
     jpegs = [to_jpeg(f) for f in files or []]
     shown_image = jpegs[-1] if jpegs else None
-    new = agent.user_message(PROVIDER, text or "Here is a photo of my appliance.",
+    new = agent.user_message(provider, text or "Here is a photo of my appliance.",
                              [base64.b64encode(j).decode() for j in jpegs])
     msgs = st.session_state.messages
-    if PROVIDER == "anthropic" and msgs and msgs[-1]["role"] == "user":  # previous turn ended on tool results
+    if provider == "anthropic" and msgs and msgs[-1]["role"] == "user":  # previous turn ended on tool results
         msgs[-1]["content"].extend(new["content"])
     else:
         msgs.append(new)
     st.session_state.display.append({"role": "user", "text": text, "image": shown_image})
     start = len(msgs)
+    traced = StepReporter(client, provider, show_step)
     try:
-        if PROVIDER == "openrouter":
-            events = agent.run_turn_openrouter(client, model, msgs, st.session_state.state, today)
+        if provider == "openrouter":
+            events = agent.run_turn_openrouter(traced, model, msgs, st.session_state.state, today)
         else:
-            events = agent.run_turn(client, model, msgs, st.session_state.state, today)
+            events = agent.run_turn(traced, model, msgs, st.session_state.state, today)
     except Exception as exc:
         st.session_state.display.append({"role": "assistant", "text": f"Sorry, the assistant is unavailable right now ({type(exc).__name__}: {str(exc)[:160]}). Please try again.", "events": []})
         return
-    texts = agent.assistant_texts(PROVIDER, msgs[start:])
+    texts = agent.assistant_texts(provider, msgs[start:])
     st.session_state.display.append({"role": "assistant", "text": "\n\n".join(texts) or "…", "events": events})
 
 
-with left:
-    if not st.session_state.display:
-        st.markdown("**Try for example**")
-        examples = [
-            "Mon lave-linge affiche E21 et l'eau ne s'évacue pas",
-            "My fridge is not cold enough",
-            "Ça sent le brûlé derrière mon lave-vaisselle",
-        ]
-        cols = st.columns(len(examples))
-        for c, ex in zip(cols, examples):
-            if c.button(ex, width="stretch"):
-                st.session_state.pending = ex
-    for item in st.session_state.display:
-        with st.chat_message(item["role"]):
-            if item.get("image"):
-                st.image(item["image"], width=220)
-            if item.get("events"):
-                render_events(item["events"])
-            if item.get("text"):
-                st.markdown(item["text"])
+def next_replay_turn():
+    cur = st.session_state.replay_cursor
+    return replay.TURNS[cur] if cur < len(replay.TURNS) else None
 
-prompt = st.chat_input("Describe the problem, or attach a photo of the display", accept_file=True,
-                       file_type=["png", "jpg", "jpeg", "webp"])
+
+def replay_turn(model: str, show_step):
+    turn = next_replay_turn()
+    if turn is None:
+        return
+    st.session_state.replay_cursor += 1
+    client = replay.ReplayClient(turn["responses"])
+    handle(turn["user"], [], client, "anthropic", model, replay.REPLAY_TODAY, show_step)
+
+
+# -------------------------------------------------------------------- sidebar
+register = agent.load_register()
+today = date.today()
+with st.sidebar:
+    st.html('<div class="rp-side-head">Demo appliances</div>'
+            '<p class="rp-side-sub">Fictional brand Arvel. Give one of these serial numbers to the assistant.</p>')
+    for k, a in enumerate(register["appliances"]):
+        end = agent.warranty_end(date.fromisoformat(a["purchase_date"]), register["legal_warranty_years"])
+        with st.container(key=f"appl-{k}"):
+            st.html(ui.appliance_card_html(a, end, today <= end))
+            st.code(a["serial"], language=None)
+    st.divider()
+    default_model = get_secret("REPARO_MODEL", list(MODELS.values())[0])
+    labels = list(MODELS)
+    idx = list(MODELS.values()).index(default_model) if default_model in MODELS.values() else 0
+    model_label = st.selectbox("Model", labels, index=idx)
+    model = MODELS[model_label]
+    if st.button("New conversation", width="stretch"):
+        reset()
+        st.rerun()
+    st.html(ui.sidebar_note_html())
+
+# --------------------------------------------------------------------- header
+st.html(ui.header_html(REPLAY))
+
+if not API_KEY and not REPLAY:
+    st.html('<div class="rp-alert" role="alert"><div><div class="rp-alert-title">No API key found</div>'
+            '<div class="rp-alert-line">Add OPENROUTER_API_KEY (or ANTHROPIC_API_KEY) to the app secrets (see README).</div>'
+            '<div class="rp-alert-sum">To run the recorded demo without a key, open the app with ?replay=1 in the URL.</div>'
+            '</div></div>')
+    st.stop()
+client = None if REPLAY else get_client(PROVIDER, API_KEY)
+
+# Test hook for the replay: ?replay=1&autoplay=N plays the first N recorded messages on load.
+if REPLAY and not st.session_state.display and not st.session_state.get("autoplayed"):
+    st.session_state.autoplayed = True
+    try:
+        n = int(st.query_params.get("autoplay", 0))
+    except ValueError:
+        n = 0
+    for _ in range(min(n, len(replay.TURNS))):
+        replay_turn(model, lambda *_: None)
+    if n:
+        st.session_state.fresh = len(st.session_state.display) - 1
+
 pending = st.session_state.pop("pending", None)
-if prompt or pending:
-    if pending:
-        text, files = pending, []
-    elif isinstance(prompt, str):
-        text, files = prompt, []
-    else:
-        text, files = prompt.text, prompt.files
-    with left:
-        with st.spinner("Reparo is checking the manual…"):
-            handle(text, files)
-    st.rerun()
 
-# ------------------------------------------------------------------- ops panel
+left, right = st.columns([1.8, 1], gap="large")
+
+# ------------------------------------------------------------------ ops panel
 s = st.session_state.state
 with right:
-    st.markdown("#### Live operations")
+    saved = s["brand_cost_avoided_eur"] + s["customer_fees_avoided_eur"]
+    st.html(ui.ops_html(s, st.session_state.kpi_shown, model))
+    st.session_state.kpi_shown = {"visits": s["visits_avoided"], "saved": saved}
 
-    def kpi(label, value, accent=False):
-        st.markdown(f'<div class="kpi"><div class="label">{label}</div>'
-                    f'<div class="value{" accent" if accent else ""}">{value}</div></div>', unsafe_allow_html=True)
+# ----------------------------------------------------------------------- chat
+with left:
+    with st.container(key="chat-panel"):
+        chat = st.container(height=600, key="chat-scroll", autoscroll=True)
+        with chat:
+            if not st.session_state.display and not pending:
+                st.html(ui.welcome_html(REPLAY))
+                examples = [e for e in ui.EXAMPLES if not REPLAY or e[1] in replay.FIRST_MESSAGES]
+                cols = st.columns(2)
+                for j, (kicker, text, mdl) in enumerate(examples):
+                    with cols[j % 2], st.container(key=f"ex-{j}"):
+                        st.html(ui.example_card_html(kicker, text, mdl))
+                        st.button(text, key=f"exbtn-{j}", on_click=on_example, args=(text,))
+            fresh = st.session_state.pop("fresh", None)
+            for i, item in enumerate(st.session_state.display):
+                if item["role"] == "user":
+                    ui.render_user(item.get("text"), item.get("image"))
+                else:
+                    ui.render_assistant(i, item.get("text"), item.get("events"), fresh == i)
 
-    kpi("Technician visits avoided", s["visits_avoided"], accent=True)
-    kpi("Warranty cost avoided (brand)", f"{s['brand_cost_avoided_eur']} €", accent=True)
-    if s["customer_fees_avoided_eur"]:
-        kpi("Diagnostic fees avoided (customer)", f"{s['customer_fees_avoided_eur']} €")
-    kpi("Technicians booked · hand-offs", f"{len(s['tickets'])} · {len(s['handoffs'])}")
-    u = s["usage"]
-    last = s["turn_latencies_s"][-1] if s["turn_latencies_s"] else 0
-    kpi("AI cost of this conversation", f"${u['cost_usd']:.4f}")
-    st.markdown(f'<p class="note">{u["calls"]} model calls · {u["input_tokens"]:,} input / {u["output_tokens"]:,} output tokens · '
-                f'last answer in {last}s · {model}</p>', unsafe_allow_html=True)
+        if REPLAY:
+            nxt = next_replay_turn()
+            bar, btn = st.columns([3, 1], vertical_alignment="center")
+            bar.html(ui.replay_bar_html(nxt["user"] if nxt else None, st.session_state.replay_cursor + 1,
+                                        len(replay.TURNS)))
+            if nxt:
+                btn.button("Play next", width="stretch",
+                           on_click=lambda: queue(next_replay_turn()["user"]))
+        st.chat_input("Replay mode: any message plays the next recorded one" if REPLAY
+                      else "Describe the problem, or attach a photo of the display",
+                      key="chat", on_submit=on_chat_submit, accept_file=True,
+                      file_type=["png", "jpg", "jpeg", "webp"])
 
-    if s["tickets"]:
-        st.markdown("##### Technician tickets")
-        for t in s["tickets"]:
-            fee = "covered by warranty" if t["covered_by_warranty"] else f"diagnostic fee {t['customer_fee_eur']} €"
-            st.markdown(f'<div class="ticket"><b>{t["ticket_id"]}</b> · {t["model"]} · {t["city"]}<br>'
-                        f'{t["slot"]} · {t["urgency"]} · {fee}<br>Probable part: <b>{t["probable_part"]}</b><br>'
-                        f'<span class="note">{t["pre_diagnosis"]}</span></div>', unsafe_allow_html=True)
-    if s["handoffs"]:
-        st.markdown("##### Human hand-offs")
-        for h in s["handoffs"]:
-            st.markdown(f'<div class="handoff"><b>{h["handoff_id"]}</b> · {h["reason"]} · priority {h["priority"]} · '
-                        f'callback {h["expected_callback"]}<br><span class="note">{h["summary"]}</span></div>',
-                        unsafe_allow_html=True)
+# ------------------------------------------------------------- process a turn
+if pending and not (REPLAY and next_replay_turn() is None):
+    text, files = pending
+    if REPLAY:  # whatever was typed, the next recorded message is played
+        text, files = next_replay_turn()["user"], []
+    with chat:
+        ui.render_user(text, to_jpeg(files[-1]) if files else None)
+        slot = st.empty()
+
+        def show_step(done, current):
+            slot.html(ui.thinking_html(done, current))
+
+        show_step([], "Reading your message")
+        if REPLAY:
+            replay_turn(model, show_step)
+        else:
+            handle(text, files, client, PROVIDER, model, today, show_step)
+    st.session_state.fresh = len(st.session_state.display) - 1
+    st.rerun()

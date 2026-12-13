@@ -1,10 +1,37 @@
 [theme]
-base = "light"
-primaryColor = "#1F5EFF"
-backgroundColor = "#FFFFFF"
-secondaryBackgroundColor = "#F6F8FB"
-textColor = "#0B1F3A"
-font = "sans serif"
+base = "dark"
+primaryColor = "#5B8CFF"
+backgroundColor = "#0B0F1C"
+secondaryBackgroundColor = "#0C1631"
+textColor = "#EFE9DF"
+linkColor = "#5B8CFF"
+linkUnderline = false
+borderColor = "rgba(239,233,223,0.12)"
+showWidgetBorder = true
+showSidebarBorder = true
+baseRadius = "10px"
+buttonRadius = "10px"
+baseFontSize = 16
+baseFontWeight = 400
+font = "Archivo:https://fonts.googleapis.com/css2?family=Archivo:wght@400;600;700;800&display=swap"
+headingFont = "Archivo:https://fonts.googleapis.com/css2?family=Archivo:wght@400;600;700;800&display=swap"
+codeFont = "Archivo:https://fonts.googleapis.com/css2?family=Archivo:wght@400;600;700;800&display=swap"
+codeFontSize = "15px"
+codeBackgroundColor = "#0B0F1C"
+headingFontWeights = [700, 700, 600, 600, 600, 600]
+# Role colours only: amber = fault / cost / alert, green = repaired / saved, blue = links / focus / progress.
+redColor = "#F5A524"
+orangeColor = "#F5A524"
+yellowColor = "#F5A524"
+greenColor = "#3ECF8E"
+blueColor = "#5B8CFF"
+
+[theme.sidebar]
+backgroundColor = "#0C1631"
+secondaryBackgroundColor = "#0B0F1C"
 
 [server]
 maxUploadSize = 10
+
+[client]
+toolbarMode = "minimal"
